@@ -1,0 +1,1598 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 86e24481c2fb714bff7babe8fa683ce93f2f2b8d..f56faf00c90e4ae50b58600352a2d54efbda4c2c 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -305,6 +305,8 @@ pub enum ControllerOption {
+     /// Phone, calls, GPS and police radio play on the controller's speaker:
+     /// 0 off, 1 there alone, 2 on the normal output too.
+     Speaker,
++    /// Bluetooth DualShock 4 speaker, mirrored to the main output.
++    Ds4Speaker,
+     /// The police radio among them.
+     CopScanner,
+     /// How the pad's haptics and speaker reach it: 0 the cable while it is
+@@ -1789,10 +1791,20 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: None,
+     },
++    Setting {
++        key: "controller_ds4_speaker",
++        page: Page::Controller,
++        label: "DS4 speaker",
++        about: "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.",
++        target: Target::Controller(ControllerOption::Ds4Speaker),
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
+     Setting {
+         key: "controller_speaker",
+         page: Page::Controller,
+-        label: "Controller speaker",
++        label: "DualSense speaker",
+         about: "DualSense: phone, calls, GPS and police radio on its speaker, or on your normal output too. Off with headphones in the controller.",
+         target: Target::Controller(ControllerOption::Speaker),
+         choices: &[c("off", 0.0), c("on", 1.0), c("both", 2.0)],
+@@ -1803,7 +1815,7 @@ pub const SETTINGS: &[Setting] = &[
+         key: "controller_speaker_volume",
+         page: Page::Controller,
+         label: "Controller speaker volume",
+-        about: "DualSense: how loud its speaker is, 1 to 10. Needs Controller speaker on.",
++        about: "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.",
+         target: Target::Controller(ControllerOption::SpeakerVolume),
+         choices: &[
+             c("1", 64.0), c("2", 68.0), c("3", 72.0), c("4", 76.0), c("5", 80.0), c("6", 84.0), c("7", 88.0),
+@@ -1826,7 +1838,7 @@ pub const SETTINGS: &[Setting] = &[
+         key: "controller_speaker_phone",
+         page: Page::Controller,
+         label: "Controller phone and GPS",
+-        about: "DualSense: phone, calls and GPS play on the controller. Needs Controller speaker on.",
++        about: "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.",
+         target: Target::Controller(ControllerOption::PhoneSpeaker),
+         choices: SWITCH,
+         when: When::Now,
+@@ -1836,7 +1848,7 @@ pub const SETTINGS: &[Setting] = &[
+         key: "controller_cop_scanner",
+         page: Page::Controller,
+         label: "Controller cop scanner",
+-        about: "DualSense: the cop scanner plays on the controller. Needs Controller speaker on.",
++        about: "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.",
+         target: Target::Controller(ControllerOption::CopScanner),
+         choices: SWITCH,
+         when: When::Now,
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics.rs b/crates/larp-hle/src/modules/gameinput/haptics.rs
+index 1e73e6cb09964d79fc528c27171c7b026e33840b..816e14db3472249aa8906044bcc388ab2379cfac 100644
+--- a/crates/larp-hle/src/modules/gameinput/haptics.rs
++++ b/crates/larp-hle/src/modules/gameinput/haptics.rs
+@@ -52,6 +52,8 @@ use std::sync::{LazyLock, Mutex};
+ use std::time::{Duration, Instant};
+ 
+ pub(super) mod bluetooth;
++#[cfg(any(windows, test))]
++mod ds4;
+ #[cfg_attr(not(windows), allow(dead_code))]
+ pub(super) mod usb;
+ #[cfg_attr(not(windows), allow(dead_code))]
+@@ -894,7 +896,7 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
+ /// unplugged at startup, and wakes an already-running player thread immediately
+ /// on USB replug instead of waiting out the 3-second retry sleep.
+ #[cfg(windows)]
+-pub(super) fn on_dualsense_connected() {
++pub(super) fn on_audio_pad_connected() {
+     if HOOKED.load(Ordering::Acquire)
+         && !STOPPING.load(Ordering::Acquire)
+         && !LIVE_DISABLED.load(Ordering::Acquire)
+@@ -1135,7 +1137,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize, exact: bool) {
+     }
+     #[cfg(feature = "diagnostics")]
+     cadence::on_hook(Ok(()));
+-    if setting == HapticsSetting::ForceOn || super::playstation::dualsense_present() {
++    if setting == HapticsSetting::ForceOn || super::playstation::dualsense_present() || super::playstation::ds4_speaker().is_some() {
+         start_player();
+     } else {
+         tracing::info!(
+@@ -1162,7 +1164,7 @@ unsafe fn install_parts(base: usize, size: usize) {
+     // SAFETY: as this function's contract.
+     match unsafe { super::speaker::install(base, size) } {
+         Ok(()) => tracing::info!(
+-            "controller speaker: ready (phone, calls and police radio play on a DualSense; LARP_DS_SPEAKER=both adds the main output, 0 disables)"
++            "controller speaker: ready (phone, calls and police radio play on DualSense or Bluetooth DualShock 4; LARP_DS_SPEAKER=both adds the main output, 0 disables)"
+         ),
+         Err(why) => tracing::warn!("controller speaker: not installed: {why}"),
+     }
+@@ -1244,6 +1246,19 @@ mod player {
+         let mut again = AGAIN;
+         while !STOPPING.load(Ordering::Acquire) {
+             let before_probe = super::wake_seq();
++            if let Some(id) = playstation::ds4_speaker() {
++                if given_up != Some(id) && speaker::available() && !super::LIVE_DISABLED.load(Ordering::Acquire) {
++                    set_playing(false);
++                    let result = super::ds4::play(id);
++                    speaker::route(None);
++                    if let Err(why) = result {
++                        given_up = Some(id);
++                        tracing::warn!(why, "DS4: controller speaker unavailable until reconnect, using main output");
++                    }
++                }
++                super::wait_for_retry(before_probe, AGAIN);
++                continue;
++            }
+             if let Some(id) = playstation::media_pad() {
+                 if given_up != Some(id) {
+                     announced = false;
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics/ds4.rs b/crates/larp-hle/src/modules/gameinput/haptics/ds4.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e2cad3d1b22ffdb649b3734f36b9890ce0c4d14
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/haptics/ds4.rs
+@@ -0,0 +1,244 @@
++//! Audio for the built-in Bluetooth DualShock 4 speaker.
++//! Only consumes the game's controller buses. No desktop or microphone capture.
++//! Packet format based on DSZ / DS4 Sound Link. See ds4/DSZ-LICENSE and
++//! ds4/DS4-Sound-Link-LICENSE. SBC encoder from MaximumFreak/dsz at
++//! 6d60e23d0bdeaa38808ff74e4648463f4d6e3f64 (crates/ds-proto/src/sbc.rs).
++
++mod sbc;
++use super::super::playstation;
++#[cfg(windows)]
++use super::super::speaker;
++
++const INPUT: usize = 768;
++const OUT: usize = sbc::SAMPLES * 4;
++const LEN: usize = 462;
++const HISTORY: usize = 32;
++const FRAME_MS: u64 = 16;
++
++/// Two positions per three input samples. Use previous input across packet
++/// boundaries. Suppress energy above the new 16 kHz Nyquist limit.
++struct Stream {
++    filter: [[f32; HISTORY]; 2],
++    prior: [f32; HISTORY],
++    codec: sbc::Encoder,
++    counter: u16,
++}
++
++impl Stream {
++    fn new() -> Self {
++        let mut filter = [[0.0; HISTORY]; 2];
++        for (phase, row) in filter.iter_mut().enumerate() {
++            for (i, tap) in row.iter_mut().enumerate() {
++                use std::f32::consts::PI;
++                let x = i as f32 - 15.0 - phase as f32 * 0.5;
++                let f = 0.575;
++                let s = if x == 0.0 {
++                    f
++                } else {
++                    (PI * f * x).sin() / (PI * x)
++                };
++                *tap = s * (0.5 + 0.5 * (PI * x / 16.0).cos());
++            }
++            let sum: f32 = row.iter().sum();
++            for v in row {
++                *v /= sum;
++            }
++        }
++        Self {
++            filter,
++            prior: [0.0; HISTORY],
++            codec: sbc::Encoder::new(),
++            counter: 0,
++        }
++    }
++
++    fn reset(&mut self) {
++        self.prior.fill(0.0);
++        self.codec.reset();
++        self.counter = 0;
++    }
++
++    fn pcm(&mut self, input: &[f32; INPUT]) -> [i16; OUT] {
++        let mut all = [0.0; HISTORY + INPUT];
++        all[..HISTORY].copy_from_slice(&self.prior);
++        for (src, dst) in input.iter().zip(&mut all[HISTORY..]) {
++            *dst = if src.is_finite() {
++                src.clamp(-1.0, 1.0)
++            } else {
++                0.0
++            };
++        }
++        self.prior.copy_from_slice(&all[INPUT..]);
++        std::array::from_fn(|i| {
++            let at = (i * 3) / 2;
++            let y: f32 = all[at..at + HISTORY]
++                .iter()
++                .zip(&self.filter[i % 2])
++                .map(|(x, w)| x * w)
++                .sum();
++            (y.clamp(-1.0, 1.0) * 32767.0).round() as i16
++        })
++    }
++
++    fn report(&mut self, input: &[f32; INPUT]) -> [u8; LEN] {
++        let samples = self.pcm(input);
++        let mut out = [0u8; LEN];
++        let [lo, hi] = self.counter.to_le_bytes();
++        out[..6].copy_from_slice(&[0x17, 0x44, 0xa0, lo, hi, 0x02]);
++        for (i, chunk) in samples.chunks_exact(sbc::SAMPLES).enumerate() {
++            let mono: &[i16; sbc::SAMPLES] = chunk.try_into().unwrap();
++            let at = 6 + i * sbc::FRAME_LEN;
++            let dst = (&mut out[at..at + sbc::FRAME_LEN]).try_into().unwrap();
++            self.codec.encode(mono, mono, dst);
++        }
++        self.counter = self.counter.wrapping_add(4);
++        let crc = playstation::crc32(&[&[0xa2], &out[..LEN - 4]]);
++        out[LEN - 4..].copy_from_slice(&crc.to_le_bytes());
++        out
++    }
++}
++
++#[cfg(windows)]
++pub(super) fn play(id: u64) -> Result<(), &'static str> {
++    use std::sync::atomic::Ordering::Acquire;
++    use std::thread::sleep;
++    use std::time::{Duration, Instant};
++    let Some(out) = playstation::media_out(id) else {
++        return Err("cannot open Bluetooth output");
++    };
++    if out.length() < LEN {
++        return Err("short Bluetooth output report");
++    }
++    let current = || {
++        !super::STOPPING.load(Acquire)
++            && !super::LIVE_DISABLED.load(Acquire)
++            && playstation::ds4_speaker() == Some(id)
++            && speaker::owned_by(id)
++    };
++    let period = Duration::from_millis(FRAME_MS);
++    let mut stream = Stream::new();
++    let mut packet_count = 0u64;
++    let mut nonzero = 0u64;
++    let mut tail = 0u32;
++    let mut pending = None;
++    let mut deadline = Instant::now();
++    let mut enabled = false;
++    tracing::info!(
++        length = out.length(),
++        "DS4: Bluetooth speaker transport ready"
++    );
++    while current() {
++        speaker::route(Some(id));
++        if !speaker::routed() {
++            if enabled {
++                stream.reset();
++            }
++            enabled = false;
++            tail = 0;
++            pending = None;
++            sleep(Duration::from_millis(8));
++            continue;
++        }
++        if !enabled {
++            enabled = true;
++            deadline = Instant::now();
++            // Send one silent packet to check the large HID write before a call.
++            tail = 1;
++        }
++        if tail == 0 {
++            if speaker::silent(0.00001) {
++                // Keep at most one frame of silence before the first sound.
++                speaker::drop_oldest(speaker::queued().saturating_sub(super::FRAME));
++                pending = None;
++                sleep(Duration::from_millis(5));
++                continue;
++            }
++            let start = *pending.get_or_insert_with(Instant::now);
++            if speaker::queued() < INPUT && start.elapsed() < period {
++                sleep(Duration::from_millis(2));
++                continue;
++            }
++            deadline = Instant::now();
++            pending = None;
++        }
++        let mut samples = [0f32; INPUT];
++        speaker::drop_oldest(speaker::queued().saturating_sub(INPUT * 2));
++        let got = speaker::drain_into(&mut samples);
++        let audible = samples[..got].iter().any(|x| x.abs() > 0.00001);
++        if audible {
++            tail = 24;
++        } else {
++            tail = tail.saturating_sub(1);
++        }
++        let packet = stream.report(&samples);
++        if !current() || !speaker::routed() {
++            continue;
++        }
++        if !out.write(&packet) {
++            return Err("audio packet write failed");
++        }
++        packet_count += 1;
++        nonzero += u64::from(audible);
++        if packet_count == 1 || (audible && (nonzero == 1 || nonzero % 300 == 0)) {
++            tracing::info!(packet_count, nonzero, "DS4: sent Bluetooth speaker reports");
++        }
++        speaker::tell_first_sounds();
++        deadline += period;
++        let now = Instant::now();
++        if now >= deadline {
++            deadline = now + period;
++        }
++        sleep(deadline.saturating_duration_since(now));
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn ds4_packet_keeps_time_and_wraps() {
++        assert_eq!(INPUT as u64 * 1000, 48000 * FRAME_MS);
++        assert_eq!(OUT as u64 * 1000, 32000 * FRAME_MS);
++        let mut stream = Stream::new();
++        stream.counter = 65532;
++        let a = stream.report(&[0.0; INPUT]);
++        assert_eq!(&a[..6], &[0x17, 0x44, 0xa0, 0xfc, 0xff, 2]);
++        for i in 0..4 {
++            let at = 6 + i * 109;
++            assert_eq!(&a[at..at + 3], &[0x9c, 0x7f, 48]);
++        }
++        assert!(a[442..458].iter().all(|x| *x == 0));
++        assert_eq!(
++            &a[458..],
++            &playstation::crc32(&[&[0xa2], &a[..458]]).to_le_bytes()
++        );
++        assert_eq!(&stream.report(&[0.4; INPUT])[3..5], &[0, 0]);
++        stream.reset();
++        assert_eq!(&stream.report(&[0.0; INPUT])[6..442], &a[6..442]);
++    }
++    #[test]
++    fn ds4_filter_dc_aliasing_and_packet_boundary() {
++        let mut stream = Stream::new();
++        let full = [1.0; INPUT];
++        let _ = stream.pcm(&full);
++        assert!(stream.pcm(&full).iter().all(|x| *x > 32760));
++        let mut impulse = [0.0; INPUT];
++        impulse[INPUT - 1] = 1.0;
++        let _ = stream.pcm(&impulse);
++        assert!(
++            stream
++                .pcm(&[0.0; INPUT])
++                .iter()
++                .any(|x| x.unsigned_abs() > 5000)
++        );
++        let alternating = std::array::from_fn(|i| if i % 2 == 0 { 1.0 } else { -1.0 });
++        assert!(
++            stream.pcm(&alternating)[32..]
++                .iter()
++                .all(|x| x.unsigned_abs() < 64)
++        );
++        stream.reset();
++        assert_eq!(stream.pcm(&[f32::NAN; INPUT]), [0; OUT]);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics/ds4/DS4-Sound-Link-LICENSE b/crates/larp-hle/src/modules/gameinput/haptics/ds4/DS4-Sound-Link-LICENSE
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd8fa4f134fc8d689e3d758da03680dc8654f692
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/haptics/ds4/DS4-Sound-Link-LICENSE
+@@ -0,0 +1,26 @@
++The SBC encoder in crates/ds-proto/src/sbc.rs and the DualShock 4 Bluetooth
++audio reports in crates/ds-proto/src/ds4.rs are ported from DS4 Sound Link
++(https://github.com/abh1shekbana/DS4-Sound-Link, by abh1shekbana,
++u/Livid-Ad-2313 on Reddit), commit 8267b6e, under the following license:
++
++MIT License
++
++Copyright (c) 2026 ControllerAudioSwitcher Contributors
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics/ds4/DSZ-LICENSE b/crates/larp-hle/src/modules/gameinput/haptics/ds4/DSZ-LICENSE
+new file mode 100644
+index 0000000000000000000000000000000000000000..763f9e9d6844d636a8d4ec88b9ed2598b4260337
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/haptics/ds4/DSZ-LICENSE
+@@ -0,0 +1,33 @@
++MIT License
++
++Copyright (c) 2026 DSZ contributors
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++
++The controller drawings (crates/dsz/assets/pads.json) are from OpenController,
++Copyright (c) 2026 Brunovncs, under the MIT License; see
++crates/dsz/assets/OpenController-LICENSE.
++
++The SBC encoder (crates/ds-proto/src/sbc.rs) and the DualShock 4 Bluetooth
++audio reports in crates/ds-proto/src/ds4.rs are ported from DS4 Sound Link,
++Copyright (c) 2026 ControllerAudioSwitcher Contributors (abh1shekbana), under
++the MIT License; see crates/ds-proto/DS4-Sound-Link-LICENSE.
++
++libopus (vendor/opus) is distributed under its own BSD license; see
++vendor/opus/COPYING.
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics/ds4/sbc.rs b/crates/larp-hle/src/modules/gameinput/haptics/ds4/sbc.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..953ef459660d551dd9b8d0523d4af2869ce6bcd9
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/haptics/ds4/sbc.rs
+@@ -0,0 +1,381 @@
++//! SBC encoder for the DualShock 4's Bluetooth audio: 32 kHz, 16 blocks,
++//! joint stereo, SNR allocation, 8 subbands, bitpool 48, which is 109 bytes
++//! for 128 frames of stereo PCM.
++//!
++//! Ported from DS4 Sound Link's `DualShock4SbcEncoder.cs`, `SbcBitStream.cs`
++//! and `SbcEncoderTables.cs` (https://github.com/abh1shekbana/DS4-Sound-Link,
++//! by abh1shekbana), which follow the Bluetooth A2DP SBC specification.
++//! Copyright (c) 2026 ControllerAudioSwitcher Contributors, MIT License; the
++//! full notice is in `crates/ds-proto/DS4-Sound-Link-LICENSE`. The arithmetic
++//! is kept step for step, so a frame comes out byte for byte the same as
++//! theirs (the tests pin frames their encoder produced).
++
++/// Encoded frame length.
++pub const FRAME_LEN: usize = 109;
++/// Stereo frames of PCM per SBC frame.
++pub const SAMPLES: usize = 128;
++
++const CHANNELS: usize = 2;
++const SUBBANDS: usize = 8;
++const BLOCKS: usize = 16;
++const BITPOOL: i32 = 48;
++const HISTORY: usize = 80;
++/// 32 kHz, 16 blocks, joint stereo, SNR, 8 subbands.
++const CONFIG: u8 = 0x7F;
++
++/// Analysis window, A2DP SBC specification, 8 subbands.
++const PROTOTYPE8: [f64; HISTORY] = [
++    0.00000000e+00, 1.56575398e-04, 3.43256425e-04, 5.54620202e-04,
++    8.23919506e-04, 1.13992507e-03, 1.47640169e-03, 1.78371725e-03,
++    2.01182542e-03, 2.10371989e-03, 1.99454554e-03, 1.61656283e-03,
++    9.02154502e-04, -1.78805361e-04, -1.64973098e-03, -3.49717454e-03,
++    5.65949473e-03, 8.02941163e-03, 1.04584443e-02, 1.27472335e-02,
++    1.46525263e-02, 1.59045603e-02, 1.62208471e-02, 1.53184106e-02,
++    1.29371806e-02, 8.85757540e-03, 2.92408442e-03, -4.91578024e-03,
++    -1.46404076e-02, -2.61098752e-02, -3.90751381e-02, -5.31873032e-02,
++    6.79989431e-02, 8.29847578e-02, 9.75753918e-02, 1.11196689e-01,
++    1.23264548e-01, 1.33264415e-01, 1.40753505e-01, 1.45389847e-01,
++    1.46955068e-01, 1.45389847e-01, 1.40753505e-01, 1.33264415e-01,
++    1.23264548e-01, 1.11196689e-01, 9.75753918e-02, 8.29847578e-02,
++    -6.79989431e-02, -5.31873032e-02, -3.90751381e-02, -2.61098752e-02,
++    -1.46404076e-02, -4.91578024e-03, 2.92408442e-03, 8.85757540e-03,
++    1.29371806e-02, 1.53184106e-02, 1.62208471e-02, 1.59045603e-02,
++    1.46525263e-02, 1.27472335e-02, 1.04584443e-02, 8.02941163e-03,
++    -5.65949473e-03, -3.49717454e-03, -1.64973098e-03, -1.78805361e-04,
++    9.02154502e-04, 1.61656283e-03, 1.99454554e-03, 2.10371989e-03,
++    2.01182542e-03, 1.78371725e-03, 1.47640169e-03, 1.13992507e-03,
++    8.23919506e-04, 5.54620202e-04, 3.43256425e-04, 1.56575398e-04,
++];
++
++pub struct Encoder {
++    matrix: Box<[[f64; HISTORY]; SUBBANDS]>,
++    history: [[f64; HISTORY]; CHANNELS],
++    samples: [[f64; SAMPLES]; CHANNELS],
++    scale: [[i32; SUBBANDS]; CHANNELS],
++    bits: [[i32; SUBBANDS]; CHANNELS],
++    joined: [bool; SUBBANDS],
++}
++
++impl Default for Encoder {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl Encoder {
++    pub fn new() -> Encoder {
++        let mut matrix = Box::new([[0f64; HISTORY]; SUBBANDS]);
++        for (band, row) in matrix.iter_mut().enumerate() {
++            for (tap, m) in row.iter_mut().enumerate() {
++                let sign = if (tap / 16) & 1 == 0 { 1.0 } else { -1.0 };
++                let prototype = PROTOTYPE8[tap] * sign;
++                *m = prototype
++                    * ((band as f64 + 0.5) * (tap as f64 - SUBBANDS as f64 / 2.0) * std::f64::consts::PI
++                        / SUBBANDS as f64)
++                        .cos();
++            }
++        }
++        Encoder {
++            matrix,
++            history: [[0.0; HISTORY]; CHANNELS],
++            samples: [[0.0; SAMPLES]; CHANNELS],
++            scale: [[0; SUBBANDS]; CHANNELS],
++            bits: [[0; SUBBANDS]; CHANNELS],
++            joined: [false; SUBBANDS],
++        }
++    }
++
++    /// Forget the filter history, for a new stream.
++    pub fn reset(&mut self) {
++        self.history = [[0.0; HISTORY]; CHANNELS];
++        self.samples = [[0.0; SAMPLES]; CHANNELS];
++    }
++
++    /// Encode 128 stereo frames into one SBC frame.
++    pub fn encode(&mut self, left: &[i16; SAMPLES], right: &[i16; SAMPLES], out: &mut [u8; FRAME_LEN]) {
++        self.analyze(0, left);
++        self.analyze(1, right);
++        self.select_joint();
++        self.scale_factors();
++        self.allocate();
++        self.write(out);
++    }
++
++    fn analyze(&mut self, ch: usize, pcm: &[i16; SAMPLES]) {
++        let history = &mut self.history[ch];
++        let out = &mut self.samples[ch];
++        for block in 0..BLOCKS {
++            let at = block * SUBBANDS;
++            history.copy_within(0..HISTORY - SUBBANDS, SUBBANDS);
++            for s in 0..SUBBANDS {
++                history[SUBBANDS - 1 - s] = pcm[at + s] as f64;
++            }
++            for band in 0..SUBBANDS {
++                let mut v = 0.0;
++                for tap in 0..HISTORY {
++                    v += self.matrix[band][tap] * history[tap];
++                }
++                out[at + band] = v;
++            }
++        }
++    }
++
++    fn select_joint(&mut self) {
++        for band in 0..SUBBANDS - 1 {
++            let (mut ml, mut mr, mut ms, mut md) = (0f64, 0f64, 0f64, 0f64);
++            for block in 0..BLOCKS {
++                let i = block * SUBBANDS + band;
++                let (l, r) = (self.samples[0][i], self.samples[1][i]);
++                ml = ml.max(l.abs());
++                mr = mr.max(r.abs());
++                ms = ms.max(((l + r) * 0.5).abs());
++                md = md.max(((l - r) * 0.5).abs());
++            }
++            let joint = scale_factor(ms) + scale_factor(md) < scale_factor(ml) + scale_factor(mr);
++            self.joined[band] = joint;
++            if !joint {
++                continue;
++            }
++            for block in 0..BLOCKS {
++                let i = block * SUBBANDS + band;
++                let (l, r) = (self.samples[0][i], self.samples[1][i]);
++                self.samples[0][i] = (l + r) * 0.5;
++                self.samples[1][i] = (l - r) * 0.5;
++            }
++        }
++        self.joined[SUBBANDS - 1] = false;
++    }
++
++    fn scale_factors(&mut self) {
++        for ch in 0..CHANNELS {
++            for band in 0..SUBBANDS {
++                let mut m = 0f64;
++                for block in 0..BLOCKS {
++                    m = m.max(self.samples[ch][block * SUBBANDS + band].abs());
++                }
++                self.scale[ch][band] = scale_factor(m);
++            }
++        }
++    }
++
++    /// SNR bit allocation, as the specification's pseudocode.
++    fn allocate(&mut self) {
++        let mut max_need = 0;
++        for ch in 0..CHANNELS {
++            for band in 0..SUBBANDS {
++                max_need = max_need.max(self.scale[ch][band]);
++                self.bits[ch][band] = 0;
++            }
++        }
++        let mut bitcount = 0;
++        let mut slicecount = 0;
++        let mut bitslice = max_need + 1;
++        loop {
++            bitslice -= 1;
++            bitcount += slicecount;
++            slicecount = 0;
++            for ch in 0..CHANNELS {
++                for band in 0..SUBBANDS {
++                    let need = self.scale[ch][band];
++                    if need > bitslice + 1 && need < bitslice + 16 {
++                        slicecount += 1;
++                    } else if need == bitslice + 1 {
++                        slicecount += 2;
++                    }
++                }
++            }
++            if bitcount + slicecount >= BITPOOL {
++                break;
++            }
++        }
++        if bitcount + slicecount == BITPOOL {
++            bitcount += slicecount;
++            bitslice -= 1;
++        }
++        for ch in 0..CHANNELS {
++            for band in 0..SUBBANDS {
++                let need = self.scale[ch][band];
++                self.bits[ch][band] = if need < bitslice + 2 { 0 } else { (need - bitslice).min(16) };
++            }
++        }
++        let (mut ch, mut band) = (0, 0);
++        while bitcount < BITPOOL && band < SUBBANDS {
++            let b = self.bits[ch][band];
++            if (2..16).contains(&b) {
++                self.bits[ch][band] += 1;
++                bitcount += 1;
++            } else if self.scale[ch][band] == bitslice + 1 && bitcount + 1 < BITPOOL {
++                self.bits[ch][band] = 2;
++                bitcount += 2;
++            }
++            advance(&mut ch, &mut band);
++        }
++        let (mut ch, mut band) = (0, 0);
++        while bitcount < BITPOOL && band < SUBBANDS {
++            if self.bits[ch][band] < 16 {
++                self.bits[ch][band] += 1;
++                bitcount += 1;
++            }
++            advance(&mut ch, &mut band);
++        }
++    }
++
++    fn write(&self, out: &mut [u8; FRAME_LEN]) {
++        out.fill(0);
++        let mut w = BitWriter { buf: out, bit: 0 };
++        w.put(0x9C, 8);
++        w.put(CONFIG as u32, 8);
++        w.put(BITPOOL as u32, 8);
++        w.put(0, 8);
++        for band in 0..SUBBANDS - 1 {
++            w.put(self.joined[band] as u32, 1);
++        }
++        w.put(0, 1);
++        for ch in 0..CHANNELS {
++            for band in 0..SUBBANDS {
++                w.put(self.scale[ch][band] as u32, 4);
++            }
++        }
++        for block in 0..BLOCKS {
++            for ch in 0..CHANNELS {
++                for band in 0..SUBBANDS {
++                    let bits = self.bits[ch][band];
++                    if bits == 0 {
++                        continue;
++                    }
++                    let levels = (1u32 << bits) - 1;
++                    let limit = (1i32 << (self.scale[ch][band] + 1)) as f64;
++                    let normalized = self.samples[ch][block * SUBBANDS + band] / limit;
++                    let q = ((normalized + 1.0) * levels as f64 * 0.5) as i64;
++                    w.put(q.clamp(0, levels as i64) as u32, bits as u32);
++                }
++            }
++        }
++        out[3] = header_crc(out);
++    }
++}
++
++fn scale_factor(max: f64) -> i32 {
++    let mut f = 0;
++    while f < 15 && (1i32 << (f + 1)) as f64 <= max {
++        f += 1;
++    }
++    f
++}
++
++fn advance(ch: &mut usize, band: &mut usize) {
++    *ch += 1;
++    if *ch == CHANNELS {
++        *ch = 0;
++        *band += 1;
++    }
++}
++
++/// MSB-first bit writer. The frame is sized for exactly the bits written.
++struct BitWriter<'a> {
++    buf: &'a mut [u8; FRAME_LEN],
++    bit: usize,
++}
++
++impl BitWriter<'_> {
++    fn put(&mut self, value: u32, count: u32) {
++        for i in (0..count).rev() {
++            let at = self.bit / 8;
++            if at >= FRAME_LEN {
++                return;
++            }
++            if (value >> i) & 1 != 0 {
++                self.buf[at] |= 0x80 >> (self.bit % 8);
++            }
++            self.bit += 1;
++        }
++    }
++}
++
++/// CRC-8 (poly 0x1D, init 0x0F) over header bytes 1-2 and the joint and
++/// scale factor bits, bytes 4..=12.
++fn header_crc(frame: &[u8; FRAME_LEN]) -> u8 {
++    let mut crc = 0x0Fu8;
++    for &b in [frame[1], frame[2]].iter().chain(&frame[4..=12]) {
++        for shift in (0..8).rev() {
++            let high = ((b >> shift) & 1) ^ (crc >> 7) != 0;
++            crc <<= 1;
++            if high {
++                crc ^= 0x1D;
++            }
++        }
++    }
++    crc
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use super::*;
++
++    pub(crate) fn unhex(s: &str) -> Vec<u8> {
++        (0..s.len())
++            .step_by(2)
++            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
++            .collect()
++    }
++
++    /// The test signal the vectors were made with: 1 kHz at 16000 on the
++    /// left, 440 Hz at 8000 on the right, rounded as .NET's `Math.Round`.
++    pub(crate) fn tone(frame: usize) -> ([i16; SAMPLES], [i16; SAMPLES]) {
++        let mut l = [0i16; SAMPLES];
++        let mut r = [0i16; SAMPLES];
++        for i in 0..SAMPLES {
++            let n = (frame * SAMPLES + i) as f64;
++            let pi = std::f64::consts::PI;
++            l[i] = ((2.0 * pi * 1000.0 * n / 32000.0).sin() * 16000.0).round_ties_even() as i16;
++            r[i] = ((2.0 * pi * 440.0 * n / 32000.0).sin() * 8000.0).round_ties_even() as i16;
++        }
++        (l, r)
++    }
++
++    // Frames from DS4 Sound Link's own encoder (DualShock4SbcEncoder,
++    // commit 8267b6e), run under .NET 8 on the same signal.
++    const SILENCE: &str = "9c7f30210000000000000000006db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db";
++    pub(crate) const TONE: [&str; 4] = [
++        "9c7f306c14d9966666c765453480207d557fbb80dd7d5580bb85a4855583c38a2484918b4bb372c206aad6e0c09219f00c39a38555f6c3189e8155c43bc55f7d5571bbe79f7d5525bb3a9f7d55033b181f7d5519bbc51f7d555f3be79f7d55b3bb3a9f7d55f03b181f7d55f8bb",
++        "9c7f303830d3000000c0000000c55b9832a6a1e7f0b91e63953aa2528add49180d35810a45c55b98056d21e7f0b51601253aa252ab2c09180d31bb3555c55b983ec161e7f0b5342f953aa252a05989180d358c5a85c55b98015f61e7f0b50472153aa252942b09180d31a95115",
++        "9c7f303830d3000000c0000000c55b983a3161e7f0b53f0a953aa252b5a489180d35a24f95c55b980deaa1e7f0b901d2553aa252839309180d35926015c55b98276d21e7f0b53912653aa252bf3449180d35b70495c55b982443a1e7f0b90f8d953aa252826349180d3582d015",
++        "9c7f303830d3000000c0000000c55b9810a221e7f0b52581253aa252b7d949180d35bf3e55c55b98384ca1e7f0b92632953aa252914189180d35831345c55b98022b61e7f0b50ef5253aa252a39009180d31b68855c55b983f2961e7f0b5397b953aa252a81c89180d35930385",
++    ];
++
++    #[test]
++    fn silence_matches_ds4_sound_link() {
++        let mut e = Encoder::new();
++        let mut out = [0u8; FRAME_LEN];
++        e.encode(&[0; SAMPLES], &[0; SAMPLES], &mut out);
++        assert_eq!(out.to_vec(), unhex(SILENCE));
++        assert_eq!(&out[..3], &[0x9C, 0x7F, 48]);
++    }
++
++    #[test]
++    fn tone_matches_ds4_sound_link_frame_for_frame() {
++        let mut e = Encoder::new();
++        let mut out = [0u8; FRAME_LEN];
++        for (f, want) in TONE.iter().enumerate() {
++            let (l, r) = tone(f);
++            e.encode(&l, &r, &mut out);
++            assert_eq!(out.to_vec(), unhex(want), "frame {f}");
++        }
++        // Reset starts the filter over: the first frame again.
++        e.reset();
++        let (l, r) = tone(0);
++        e.encode(&l, &r, &mut out);
++        assert_eq!(out.to_vec(), unhex(TONE[0]));
++    }
++
++    #[test]
++    fn header_crc_is_the_sbc_crc8() {
++        let mut e = Encoder::new();
++        let mut out = [0u8; FRAME_LEN];
++        let (l, r) = tone(1);
++        e.encode(&l, &r, &mut out);
++        let crc = out[3];
++        out[3] = 0;
++        assert_eq!(header_crc(&out), crc);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index ca55722683237c79d6666f867cf304c73d6976de..a5e1b2832a41ab6361f91b8c48c5926d62409ef7 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -1149,6 +1149,10 @@ pub(super) fn headphones(pad: Sony, report: &[u8], bluetooth: bool) -> Option<bo
+     let at = match (pad, report.first()?, bluetooth) {
+         (Sony::DualSense, 0x01, false) => 54,
+         (Sony::DualSense, 0x31, true) => 55,
++        // DS4 status byte 0 (USB byte 30, with a two-byte Bluetooth header).
++        // Require the full extended state, never guess from a short report.
++        (Sony::DualShock4, 0x11, true) if report.len() >= 78 && report[1] & 0x80 != 0 =>
++            return Some(report[32] & 0x20 != 0),
+         _ => return None,
+     };
+     report.get(at).map(|status| status & 1 != 0)
+@@ -1441,9 +1445,20 @@ impl PadAudio {
+     }
+ }
+ 
+-/// Puts `audio` into a DualSense's `report`; any other pad's stays as it is.
++/// Merge audio into a control report without changing motor or LED bytes.
+ fn set_audio(pad: Sony, bluetooth: bool, report: &mut [u8], audio: PadAudio) {
+-    if pad != Sony::DualSense {
++    if pad == Sony::DualShock4 {
++        use super::speaker::Audio;
++        if bluetooth && report.len() >= 462 && report[0] == 0x11 && audio.speaker != Audio::Untouched {
++            let on = audio.speaker == Audio::Speaker;
++            // DS4 Sound Link / DSZ. Keep input streaming while audio plays.
++            report[1] = if on { 0xc4 } else { 0xc0 };
++            report[2] = if on { 0xa0 } else { 0 };
++            report[3] |= 0x80; // Only write the speaker volume. Leave mic and jack alone.
++            report[24] = if on { audio.volume.min(100) } else { 0 };
++            let crc = crc32(&[&[0xa2], &report[..74]]);
++            report[74..78].copy_from_slice(&crc.to_le_bytes());
++        }
+         return;
+     }
+     let shared = if bluetooth { 3 } else { 1 };
+@@ -1610,7 +1625,7 @@ pub(super) fn link() -> Link {
+ }
+ 
+ #[cfg(windows)]
+-pub(super) use host::{bluetooth_radio, hid_paths, media_out, media_pad, on_cable, pads_into, rumble, stop_rumble};
++pub(super) use host::{ds4_speaker, bluetooth_radio, hid_paths, media_out, media_pad, on_cable, pads_into, rumble, stop_rumble};
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(super) enum Mode {
+@@ -2178,6 +2193,16 @@ mod host {
+         pads.iter().filter(|pad| is_dualsense(pad)).find(|pad| pad.bluetooth).map(|pad| pad.id)
+     }
+ 
++    // Keep DualSense priority. With multiple pads, don't guess which DS4 to use.
++    fn ds4_pad_of(pads: &[Pad], link: super::Link) -> Option<u64> {
++        let [pad] = pads else { return None };
++        if !pad.bluetooth || link == super::Link::Usb {
++            return None;
++        }
++        let path = String::from_utf16_lossy(&pad.path);
++        matches!(super::ids_in(&path), Some((super::SONY, 0x05c4 | 0x09cc))).then_some(pad.id)
++    }
++
+     fn is_dualsense(pad: &Pad) -> bool {
+         super::in_path(&String::from_utf16_lossy(&pad.path)) == Some(Sony::DualSense)
+     }
+@@ -2191,6 +2216,9 @@ mod host {
+         if let Some(id) = media_pad_of(pads, link) {
+             return Some((id, None));
+         }
++        if let Some(id) = ds4_pad_of(pads, link) {
++            return Some((id, None));
++        }
+         let mut wired = pads.iter().filter(|pad| is_dualsense(pad) && !pad.bluetooth);
+         let pad = wired.next().filter(|_| wired.next().is_none())?;
+         Some((pad.id, Some(pad.container?)))
+@@ -2217,15 +2245,33 @@ mod host {
+         let link = super::link();
+         MEDIA_PAD.store(media_pad_of(pads, link).map_or(0, |id| id + 1), Ordering::Release);
+         *CABLED.lock().unwrap_or_else(PoisonError::into_inner) = cabled_of(pads);
+-        let now = (speaker_pad_of(pads, link), pads.iter().any(is_dualsense));
++        // Track the physical connection even in USB-only mode. The player
++        // consults the live connection setting before routing any audio.
++        let ds4 = ds4_pad_of(pads, super::Link::Auto);
++        let owner = ds4.map(|id| (id, None)).or_else(|| speaker_pad_of(pads, link));
++        let now = (owner, pads.iter().any(is_dualsense));
+         let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+         if told.0 != now.0 {
+-            speaker::own(now.0.map(|(id, _)| id), now.0.and_then(|(_, wired)| wired));
++            // DS4 has no microphone button to undo a previous pad's mute.
++            if let Some(id) = ds4 {
++                speaker::unmute();
++                speaker::own_ds4(id);
++            } else {
++                speaker::own(now.0.map(|(id, _)| id), now.0.and_then(|(_, wired)| wired));
++            }
+         }
+         if told.1 != now.1 {
+             haptics::dualsense_open(now.1);
+         }
+         *told = now;
++        DS4_SPEAKER.store(ds4.map_or(0, |id| id + 1), Ordering::Release);
++    }
++
++    // Separate from MEDIA_PAD. A DS4 must never receive DualSense audio haptics.
++    static DS4_SPEAKER: AtomicU64 = AtomicU64::new(0);
++    pub(in super::super) fn ds4_speaker() -> Option<u64> {
++        let id = DS4_SPEAKER.load(Ordering::Acquire).checked_sub(1)?;
++        (super::link() != super::Link::Usb).then_some(id)
+     }
+ 
+     /// One more than its connection id; 0 for none.
+@@ -2329,7 +2375,9 @@ mod host {
+             unsafe { CloseHandle(handle) };
+             return None;
+         }
+-        STREAMED.store(id + 1, Ordering::Release);
++        if super::in_path(&String::from_utf16_lossy(&path)) == Some(Sony::DualSense) {
++            STREAMED.store(id + 1, Ordering::Release);
++        }
+         Some(MediaOut { handle, event, length: reports.output })
+     }
+ 
+@@ -2397,6 +2445,12 @@ mod host {
+         assert_eq!(speaker_pad_of(&[dualshock, edge], Link::Auto), Some((6, wired)));
+         let dualshock = path(7, r"\\?\hid#vid_054c&pid_09cc&mi_03#d");
+         assert_eq!(speaker_pad_of(std::slice::from_ref(&dualshock), Link::Auto), None);
++        let bt4 = |id| Pad { bluetooth: true, ..path(id, r"\?hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&09cc#x") };
++        assert_eq!(speaker_pad_of(&[bt4(1)], Link::Auto), Some((1, None)));
++        assert_eq!(speaker_pad_of(&[bt4(1)], Link::Usb), None);
++        assert_eq!(speaker_pad_of(&[bt4(1), bt4(2)], Link::Bluetooth), None);
++        assert_eq!(media_pad_of(&[bt4(1)], Link::Bluetooth), None);
++        assert_eq!(speaker_pad_of(&[bt4(1), on(2, true)], Link::Bluetooth), Some((2, None)));
+         // Whose outputs the haptics may be played on: the DualSenses' that are
+         // on a cable now and known, and nobody's for one that is not known.
+         assert_eq!(cabled_of(&[]), []);
+@@ -2544,8 +2598,8 @@ mod host {
+             }
+             let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
+             sync_active_hooks();
+-            if pad == Sony::DualSense {
+-                haptics::on_dualsense_connected();
++            if pad == Sony::DualSense || (pad == Sony::DualShock4 && bluetooth) {
++                haptics::on_audio_pad_connected();
+             }
+             if !was_connected && enabled() {
+                 tracing::info!(
+@@ -4202,6 +4256,34 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn ds4_audio_control_preserves_input_lights_and_rumble() {
++        use super::super::speaker::Audio;
++        let mut r = super::rumble_report_with_lightbar(Sony::DualShock4, true, 547, 0x3500, 0x6500, Triggers::default(), Some([2,3,4]));
++        let original = r.clone();
++        let apply = |r: &mut [u8], mode| {
++            super::set_audio(Sony::DualShock4, true, r, super::PadAudio {volume: 84, ..super::PadAudio::new(mode, false, None)});
++        };
++        apply(&mut r, Audio::Untouched);
++        assert_eq!(r, original);
++        apply(&mut r, Audio::Speaker);
++        assert_eq!(&r[..4], &[0x11, 0xc4, 0xa0, 0x83]);
++        assert_eq!(&r[6..11], &original[6..11]);
++        assert_eq!(r[24], 84);
++        assert_eq!(&r[74..78], &super::crc32(&[&[0xa2], &r[..74]]).to_le_bytes());
++        assert!(r[78..].iter().all(|x| *x==0));
++        apply(&mut r, Audio::Restored);
++        assert_eq!((r[2],r[24]), (0,0));
++        let mut state = [0u8; 78];
++        state[0] = 0x11;
++        assert_eq!(super::headphones(Sony::DualShock4, &state, true), None);
++        state[1] = 0xc0;
++        assert_eq!(super::headphones(Sony::DualShock4, &state, true), Some(false));
++        state[32] = 0x20;
++        assert_eq!(super::headphones(Sony::DualShock4, &state, true), Some(true));
++        assert_eq!(super::headphones(Sony::DualShock4, &state[..33], true), None);
++    }
++
+     #[test]
+     fn headphones_are_read_from_full_reports_only() {
+         let mut usb = [0u8; 64];
+diff --git a/crates/larp-hle/src/modules/gameinput/speaker.rs b/crates/larp-hle/src/modules/gameinput/speaker.rs
+index 097b2ffc1764522489b745d65c68a65cb56c57ed..307dbdf541688665be30c3f3e844040556a5663b 100644
+--- a/crates/larp-hle/src/modules/gameinput/speaker.rs
++++ b/crates/larp-hle/src/modules/gameinput/speaker.rs
+@@ -161,6 +161,8 @@ fn both() -> bool {
+ /// The connection whose speaker plays, and what its own reader has said of it.
+ /// The hooks never take its lock: they read what [`Owner::publish`] stores.
+ struct Owner {
++    /// Only the Bluetooth DualShock 4 uses the separate on/off switch.
++    ds4: bool,
+     /// The connection's id; `None` without a DualSense, with two on cables, or
+     /// with one on a cable whose sound output cannot be told.
+     id: Option<u64>,
+@@ -179,14 +181,14 @@ static OWNER: Mutex<Owner> = Mutex::new(Owner::none());
+ 
+ impl Owner {
+     const fn none() -> Owner {
+-        Owner { id: None, wired: None, jack: None, asked: false, path: false }
++        Owner { ds4: false, id: None, wired: None, jack: None, asked: false, path: false }
+     }
+ 
+     /// Lets the hooks move sounds to the pad, or not any more. They do only
+     /// while the pad's output path is confirmed to be its speaker.
+     fn publish(&self) {
+         let on = self.asked && self.path;
+-        MAIN_TOO.store(u32::from(!pad_only(both(), self.path)), Ordering::Release);
++        MAIN_TOO.store(u32::from(!pad_only(self.ds4 || both(), self.path)), Ordering::Release);
+         // Its sounds that already go to `Pad` still end there.
+         PHONE_ROUTED.store(u32::from(on && options::on(ControllerOption::PhoneSpeaker)), Ordering::Release);
+         let was = ROUTED.swap(u32::from(on), Ordering::AcqRel) != 0;
+@@ -206,11 +208,20 @@ impl Owner {
+ /// nothing known, and nothing moves to it until it has said its own; with
+ /// `None` the hooks are the title's own code again when this returns.
+ pub(super) fn own(id: Option<u64>, wired: Option<Container>) {
++    set_owner(id, wired, false);
++}
++
++#[cfg(any(windows, test))]
++pub(super) fn own_ds4(id: u64) {
++    set_owner(Some(id), None, true);
++}
++
++fn set_owner(id: Option<u64>, wired: Option<Container>, ds4: bool) {
+     let mut owner = lock(&OWNER);
+-    if (owner.id, owner.wired) == (id, wired) {
++    if (owner.id, owner.wired, owner.ds4) == (id, wired, ds4) {
+         return;
+     }
+-    *owner = Owner { id, wired, ..Owner::none() };
++    *owner = Owner { id, wired, ds4, ..Owner::none() };
+     owner.publish();
+     ARMED.store(0, Ordering::Release);
+ }
+@@ -513,7 +524,8 @@ pub(super) fn route(stream: Option<u64>) {
+         tell_group();
+     }
+     let mut owner = lock(&OWNER);
+-    let armed = stream.is_some() && stream == owner.id && available() && options::on(ControllerOption::Speaker);
++    let option = if owner.ds4 { ControllerOption::Ds4Speaker } else { ControllerOption::Speaker };
++    let armed = stream.is_some() && stream == owner.id && available() && options::on(option);
+     // Headphones: the PS5 then leaves the speaker off, and the sounds stay on
+     // the main output. So they do until the pad has said there are none, and
+     // while the keyboard and mouse or another pad is in use.
+@@ -775,7 +787,7 @@ pub(super) fn tell_first_sounds() {
+     let new = heard & !TOLD.fetch_or(heard, Ordering::Relaxed);
+     for (from, what) in [(FROM_PAD, "phone"), (FROM_RADIO, "police radio"), (FROM_HANDSET, "phone voice")] {
+         if new & from != 0 {
+-            tracing::info!(controller_only = !both(), "controller speaker: first {what} sound for the pad's speaker");
++            tracing::info!(controller_only = MAIN_TOO.load(Ordering::Acquire) == 0, "controller speaker: first {what} sound for the pad's speaker");
+         }
+     }
+ }
+@@ -820,7 +832,8 @@ pub(super) unsafe fn take_bus(group: usize, which: Bus) {
+     if samples.iter().any(|s| s.abs() > 0.001) {
+         activity::bus(which);
+     }
+-    let both = both();
++    // Use the route published by the current owner, including the DS4 mirror.
++    let both = MAIN_TOO.load(Ordering::Acquire) != 0;
+     match which {
+         Bus::RadioDirect | Bus::Radio => {
+             heard(FROM_RADIO, samples);
+@@ -1977,6 +1990,37 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn ds4_switch_is_live_and_independent_of_dualsense() {
++        let _pad = Pad::new(None, false);
++        let id = Pad::ID;
++        own_ds4(id);
++        headphones(id, false);
++        options::set(ControllerOption::Speaker, Some(0.0));
++        for choice in [None, Some(1.0)] {
++            options::set(ControllerOption::Ds4Speaker, choice);
++            route(Some(id));
++            assert_eq!(audio(id, Audio::Untouched, false), Audio::Speaker);
++            path_set(id, true);
++            assert_eq!(hooks(), [1; 3]);
++            assert_eq!(MAIN_TOO.load(Ordering::Acquire), 1);
++            options::set(ControllerOption::Ds4Speaker, Some(0.0));
++            route(Some(id));
++            assert_eq!(hooks(), [0; 3]);
++            assert_eq!(audio(id, Audio::Speaker, false), Audio::Restored);
++            path_set(id, false);
++        }
++        options::set(ControllerOption::Speaker, Some(1.0));
++        own(Some(id), Some(Pad::device()));
++        headphones(id, false);
++        route(Some(id));
++        path_set(id, true);
++        assert_eq!(hooks(), [1; 3]);
++        assert_eq!(MAIN_TOO.load(Ordering::Acquire), 0);
++        options::set(ControllerOption::Speaker, None);
++        options::set(ControllerOption::Ds4Speaker, None);
++    }
++
+     #[test]
+     fn both_is_the_menus_choice_and_keeps_the_main_output() {
+         let _pad = Pad::new(Some(false), true);
+diff --git a/crates/larp-hle/src/settings/menu/catalog.rs b/crates/larp-hle/src/settings/menu/catalog.rs
+index 7d792c9f6aea989837780b017eb8707af63a9122..2adbf00c3f9e510a6d6f2f887ec2ce0fffbab7a4 100644
+--- a/crates/larp-hle/src/settings/menu/catalog.rs
++++ b/crates/larp-hle/src/settings/menu/catalog.rs
+@@ -205,6 +205,7 @@ const BINDINGS: &[Group] = &[
+ /// `change::bind_button`). Swimming is on foot: the game does not say when the
+ /// player swims.
+ const BUTTONS: &[Group] = &[
++    group("DualShock 4", &[Item::Option("controller_ds4_speaker")]),
+     group("On foot", &[Item::Pad(0), Item::Pad(1), Item::Pad(2), Item::Pad(3), Item::Pad(4), Item::Pad(5), Item::Pad(6)]),
+     group("Combat", &[Item::Pad(7), Item::Pad(8), Item::Pad(9), Item::Pad(10), Item::Pad(11)]),
+     group("Driving", &[
+@@ -889,7 +890,7 @@ mod tests {
+         let at = Tab::ALL.iter().position(|&t| t == Tab::DualSense).unwrap();
+         assert_eq!(Tab::ALL[at - 1], Tab::Controller);
+         let items: Vec<Item> = groups(Tab::DualSense).iter().flat_map(|g| g.items).copied().collect();
+-        let pads: Vec<&Setting> = definitions().filter(|d| d.page == Page::Controller && !buttons(d)).collect();
++        let pads: Vec<&Setting> = definitions().filter(|d| d.page == Page::Controller && !buttons(d) && d.key != "controller_ds4_speaker").collect();
+         assert_eq!(pads.len(), items.len());
+         for def in pads {
+             assert!(items.contains(&Item::Option(def.key)), "{}", def.key);
+@@ -898,12 +899,13 @@ mod tests {
+     }
+ 
+     /// What a PS4 controller has too says so, and nothing else does: read from
+-    /// the code that uses each. It has no adaptive triggers, speaker route or
+-    /// haptics here.
++    /// the code that uses each. Its Bluetooth speaker uses the shared volume,
++    /// phone and scanner settings.
+     #[test]
+     fn the_settings_a_ps4_controller_can_use_say_so() {
+         for def in definitions().filter(|d| d.page == Page::Controller && !buttons(d)) {
+-            let there = def.key == "controller_connection"
++            let there = matches!(def.key, "controller_connection" | "controller_ds4_speaker"
++                | "controller_speaker_volume" | "controller_speaker_phone" | "controller_cop_scanner")
+                 || ["controller_light_bar", "controller_touchpad", "controller_swipe_"].iter().any(|start| def.key.starts_with(start));
+             assert_eq!(def.about.contains("PS4"), there, "{}: {}", def.key, def.about);
+         }
+@@ -942,7 +944,8 @@ mod tests {
+         let fly = Some(Set::Fly);
+         assert_eq!(moved, [(fly, "Yaw left", 4), (fly, "Yaw right", 5), (fly, "Fire", 0)]);
+         assert_eq!(groups(Tab::Controller).iter().map(|g| g.title).collect::<Vec<_>>(),
+-            ["On foot", "Combat", "Driving", "Flying", "Boats and swimming", "Phone and menus", "DualSense Edge", "Defaults"]);
++            ["DualShock 4", "On foot", "Combat", "Driving", "Flying", "Boats and swimming", "Phone and menus", "DualSense Edge", "Defaults"]);
++        assert_eq!(items.first(), Some(&Item::Option("controller_ds4_speaker")));
+         assert_eq!(choice("controller_speaker", "on"), "Controller only");
+         assert_eq!(choice("controller_speaker", "both"), "Controller and main output");
+         assert_eq!(choice("controller_speaker", "off"), "Off");
+diff --git a/crates/larp-hle/src/settings/menu/tests.rs b/crates/larp-hle/src/settings/menu/tests.rs
+index 6c6f14a15cda4f1dc8d9701f4cc88d967f9448f5..87692c7cc4a4343ffb30a2d7d03c398a07bb6cf3 100644
+--- a/crates/larp-hle/src/settings/menu/tests.rs
++++ b/crates/larp-hle/src/settings/menu/tests.rs
+@@ -478,6 +478,33 @@ fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
+     std::fs::remove_file(s.path).unwrap();
+ }
+ 
++#[test]
++fn ds4_speaker_switch_changes_live_and_persists_in_controller_settings() {
++    if !isolated(&[]) { return }
++    use larp_game::settings::ControllerOption;
++    use crate::modules::gameinput::options;
++    let mut s = open_menu();
++    let key = "controller_ds4_speaker";
++    s.path = std::env::temp_dir().join(format!("larp-ds4-menu-{}.ini", std::process::id()));
++    let contents = "[controller]\ncontroller_speaker = off\ncontroller_ds4_speaker = on\n; keep\n";
++    std::fs::write(&s.path, contents).unwrap();
++    s.file = file::File::parse(contents);
++    s.opts = crate::settings::options(&s.path, &s.file);
++    select(&mut s, Tab::Controller, Item::Option(key));
++    let i = s.opts.iter().position(|o| o.def.key == key).unwrap();
++    assert_eq!(s.opts[i].when(false), When::Now);
++    assert_eq!(s.opts[i].def.target.layer_default(), Some("on"));
++    for (pick, text) in [(0, "off"), (1, "on")] {
++        change(&mut s, i, Some(pick));
++        assert_eq!(options::chosen(ControllerOption::Ds4Speaker), Some(pick as f32));
++        let saved = std::fs::read_to_string(&s.path).unwrap();
++        assert_eq!(saved, contents.replace(" = on", &format!(" = {text}")));
++        let reopened = crate::settings::options(&s.path, &file::File::parse(&saved));
++        assert_eq!(reopened[i].written(), Some(pick as f64));
++    }
++    std::fs::remove_file(s.path).unwrap();
++}
++
+ #[test]
+ fn frame_pacing_switches_live_and_reset_turns_it_back_on() {
+     if !isolated(&[]) { return }
+diff --git a/launcher/src-tauri/src/settings.rs b/launcher/src-tauri/src/settings.rs
+index 0430c68b24d3f953a369763d2987effa4c993891..17c07b85a7ddc0e1d7d08241e861da993b9743a9 100644
+--- a/launcher/src-tauri/src/settings.rs
++++ b/launcher/src-tauri/src/settings.rs
+@@ -629,6 +629,21 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn ds4_switch_is_saved_separately_from_dualsense() {
++        let key = "controller_ds4_speaker";
++        let def = definitions().into_iter().find(|d| d.key == key).unwrap();
++        assert!(!def.advanced && !def.launch_only);
++        let mut text = String::from("[controller]\ncontroller_speaker = both\n");
++        for choice in ["off", "on"] {
++            text = rewrite(&text, &Values::from([(key.into(), choice.into())])).unwrap();
++            let saved = parse(&text);
++            assert_eq!(saved[key], choice);
++            assert_eq!(saved["controller_speaker"], "both");
++            assert_eq!(text.matches("controller_ds4_speaker = ").count(), 1);
++        }
++    }
++
+     #[test]
+     fn controller_buttons_are_saved_in_their_own_section() {
+         let key = "controller_remap_cross";
+diff --git a/launcher/src/controls.ts b/launcher/src/controls.ts
+index 41685ab32b53489bf9a8a762ed4d615993d2e0ca..d064ad909078abe5085016696068bcc1f8da1213 100644
+--- a/launcher/src/controls.ts
++++ b/launcher/src/controls.ts
+@@ -850,10 +850,11 @@ export interface SegmentedOption {
+   title?: string
+ }
+ 
+-// These settings present "default" and "off" as one position.
++// Two-position switches. Only the DS4 speaker defaults to On.
+ // Keep their distinct write values. Other off/on definitions also expose Auto.
+ export const titleSwitchOff: Partial<Record<string, string>> = {
+   hdr: 'default',
++  controller_ds4_speaker: 'off',
+   first_person: 'off',
+   ray_reconstruction: 'off',
+   raw_reflections: 'off',
+diff --git a/launcher/src/locales/ar.ts b/launcher/src/locales/ar.ts
+index 5e4f268f1c81be3642d901c90ebc3724b759d897..d6be64f89ac2928bc8e7e01086c72d5338279ebe 100644
+--- a/launcher/src/locales/ar.ts
++++ b/launcher/src/locales/ar.ts
+@@ -2135,6 +2135,12 @@ export default {
+   "Touchpad click": "نقر لوحة اللمس",
+   "Green": "أخضر",
+   "Purple": "بنفسجي",
++  "DS4 speaker": "مكبر صوت DS4",
++  "DualSense speaker": "مكبر صوت DualSense",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "شغّل أصوات الهاتف واللاسلكي على يد PS4 عبر البلوتوث. يستمر الصوت الرئيسي. افصل سماعات الرأس عن يد التحكم.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "مستوى الصوت من 1 إلى 10 ليد DualSense ويد PS4 عبر البلوتوث. فعّل مكبر صوت يد التحكم أولًا.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "شغّل أصوات الهاتف والمكالمات والملاحة على يد DualSense أو يد PS4 عبر البلوتوث عند تشغيل مكبر الصوت.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "شغّل لاسلكي الشرطة على يد DualSense أو يد PS4 عبر البلوتوث عند تشغيل مكبر الصوت.",
+   "Controller speaker": "سماعة وحدة التحكم",
+   "Map": "الخريطة",
+   "Swipes": "السحب",
+diff --git a/launcher/src/locales/de.ts b/launcher/src/locales/de.ts
+index 96ebd8aa6fcb0d67df575e07520968c530052d4d..c5479cee118510823ed21ac05ad7bf3576ed1e37 100644
+--- a/launcher/src/locales/de.ts
++++ b/launcher/src/locales/de.ts
+@@ -2135,6 +2135,12 @@ export default {
+   "Touchpad click": "Touchpad-Klick",
+   "Green": "Grün",
+   "Purple": "Lila",
++  "DS4 speaker": "DS4-Lautsprecher",
++  "DualSense speaker": "DualSense-Lautsprecher",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "Telefon und Funk über Bluetooth am PS4-Controller wiedergeben. Die Hauptausgabe bleibt an. Kopfhörer vom Controller abziehen.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "Lautstärke von 1 bis 10 für DualSense und PS4-Controller über Bluetooth. Zuerst den Controller-Lautsprecher einschalten.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Telefontöne, Anrufe und GPS bei aktivem Lautsprecher über DualSense oder den PS4-Controller per Bluetooth wiedergeben.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Polizeifunk bei aktivem Lautsprecher über DualSense oder den PS4-Controller per Bluetooth wiedergeben.",
+   "Controller speaker": "Controller-Lautsprecher",
+   "Map": "Karte",
+   "Swipes": "Wischen",
+diff --git a/launcher/src/locales/es.ts b/launcher/src/locales/es.ts
+index c8cb8f96370decce0f43121da3ddba360e9f5e02..cdd10c29d0fc5c75280c55a42573c20e30740841 100644
+--- a/launcher/src/locales/es.ts
++++ b/launcher/src/locales/es.ts
+@@ -2135,6 +2135,12 @@ export default {
+   "Touchpad click": "Clic del panel táctil",
+   "Green": "Verde",
+   "Purple": "Morado",
++  "DS4 speaker": "Altavoz del DS4",
++  "DualSense speaker": "Altavoz del DualSense",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "Reproduce el teléfono y la radio por Bluetooth en el mando de PS4. El audio principal sigue activo. Desconecta los auriculares del mando.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "Volumen de 1 a 10 para DualSense y mandos de PS4 por Bluetooth. Activa primero el altavoz del mando.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Reproduce sonidos del teléfono, llamadas y GPS en DualSense o mandos de PS4 por Bluetooth con el altavoz activado.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Reproduce la radio de la policía en DualSense o mandos de PS4 por Bluetooth con el altavoz activado.",
+   "Controller speaker": "Altavoz del mando",
+   "Map": "Mapa",
+   "Swipes": "Deslizamientos",
+diff --git a/launcher/src/locales/fr.ts b/launcher/src/locales/fr.ts
+index 2d21a356c96e3f98a1912ce25a495d9f4545060e..2180e9b84f68d301811327f879903a38d9803f91 100644
+--- a/launcher/src/locales/fr.ts
++++ b/launcher/src/locales/fr.ts
+@@ -2364,6 +2364,12 @@ export default {
+   "Touchpad click": "Clic du pavé tactile",
+   "Green": "Vert",
+   "Purple": "Violet",
++  "DS4 speaker": "Haut-parleur DS4",
++  "DualSense speaker": "Haut-parleur DualSense",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "Diffuse le téléphone et la radio sur la manette PS4 en Bluetooth. La sortie principale reste active. Débranchez le casque de la manette.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "Volume de 1 à 10 pour la DualSense et les manettes PS4 en Bluetooth. Activez d’abord le haut-parleur de la manette.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Diffuse les sons du téléphone, les appels et le GPS sur la DualSense et les manettes PS4 en Bluetooth si leur haut-parleur est activé.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Diffuse la radio de la police sur la DualSense et les manettes PS4 en Bluetooth si leur haut-parleur est activé.",
+   "Controller speaker": "Haut-parleur de la manette",
+   "Map": "Carte",
+   "Swipes": "Balayages",
+diff --git a/launcher/src/locales/it.ts b/launcher/src/locales/it.ts
+index 6c871458a5e50e569ee7b83b68263828fc124344..3cec5589ab6053b17d8f75ee774f072e71a31842 100644
+--- a/launcher/src/locales/it.ts
++++ b/launcher/src/locales/it.ts
+@@ -2135,6 +2135,12 @@ export default {
+   "Touchpad click": "Clic del touchpad",
+   "Green": "Verde",
+   "Purple": "Viola",
++  "DS4 speaker": "Altoparlante DS4",
++  "DualSense speaker": "Altoparlante DualSense",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "Riproduci telefono e radio sul controller PS4 via Bluetooth. L’audio principale resta attivo. Scollega le cuffie dal controller.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "Volume da 1 a 10 per DualSense e controller PS4 via Bluetooth. Prima attiva l’altoparlante del controller.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Riproduci i suoni del telefono, le chiamate e il GPS su DualSense e controller PS4 via Bluetooth con l’altoparlante attivo.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Riproduci la radio della polizia su DualSense e controller PS4 via Bluetooth con l’altoparlante attivo.",
+   "Controller speaker": "Altoparlante del controller",
+   "Map": "Mappa",
+   "Swipes": "Scorrimenti",
+diff --git a/launcher/src/locales/ja.ts b/launcher/src/locales/ja.ts
+index cf349aa2f24fc7ecf88a1ad9ea04a29e9961008b..5cc2c52b17347cc48a2f15cc63bc9dcad1bb0d61 100644
+--- a/launcher/src/locales/ja.ts
++++ b/launcher/src/locales/ja.ts
+@@ -2291,6 +2291,12 @@ export default {
+   "Touchpad click": "タッチパッドのクリック",
+   "Green": "緑",
+   "Purple": "紫",
++  "DS4 speaker": "DS4 スピーカー",
++  "DualSense speaker": "DualSense スピーカー",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "Bluetooth 接続の PS4 コントローラーから電話と無線の音を出します。通常の出力も続きます。コントローラーからヘッドホンを外してください。",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "DualSense と Bluetooth 接続の PS4 コントローラーの音量を 1～10 で調整します。先にスピーカーをオンにしてください。",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "DualSense と Bluetooth 接続の PS4 コントローラーのスピーカーがオンのときに電話の操作音、通話、GPS 音声を再生します。",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "DualSense と Bluetooth 接続の PS4 コントローラーのスピーカーがオンのときに警察無線を再生します。",
+   "Controller speaker": "コントローラーのスピーカー",
+   "Map": "マップ",
+   "Swipes": "スワイプ",
+diff --git a/launcher/src/locales/ko.ts b/launcher/src/locales/ko.ts
+index ac7dfdc3ceed7598d247f7545fdab58385f96a4f..d8457d8a4a00ccff06d0442c8da4fd6cde2151b8 100644
+--- a/launcher/src/locales/ko.ts
++++ b/launcher/src/locales/ko.ts
+@@ -2339,6 +2339,12 @@ export default {
+   "Touchpad click": "터치패드 클릭",
+   "Green": "초록",
+   "Purple": "보라",
++  "DS4 speaker": "DS4 스피커",
++  "DualSense speaker": "DualSense 스피커",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "블루투스로 연결한 PS4 컨트롤러에서 전화와 무전 소리를 재생합니다. 기본 출력도 유지됩니다. 컨트롤러에서 헤드폰을 분리하세요.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "DualSense 및 블루투스 PS4 컨트롤러의 음량을 1~10으로 조절합니다. 먼저 컨트롤러 스피커를 켜세요.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "스피커가 켜져 있을 때 DualSense 및 블루투스 PS4 컨트롤러에서 전화 효과음, 통화 및 GPS 안내를 재생합니다.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "스피커가 켜져 있을 때 DualSense 및 블루투스 PS4 컨트롤러에서 경찰 무전을 재생합니다.",
+   "Controller speaker": "컨트롤러 스피커",
+   "Map": "지도",
+   "Swipes": "쓸어넘기기",
+diff --git a/launcher/src/locales/pl.ts b/launcher/src/locales/pl.ts
+index c3aadda05689deeae2d162ad13b8d556d9b76df5..626afdb983457205d2ec91797cc61d56cf84bfbd 100644
+--- a/launcher/src/locales/pl.ts
++++ b/launcher/src/locales/pl.ts
+@@ -2135,6 +2135,12 @@ export default {
+   "Touchpad click": "Kliknięcie touchpada",
+   "Green": "Zielony",
+   "Purple": "Fioletowy",
++  "DS4 speaker": "Głośnik DS4",
++  "DualSense speaker": "Głośnik DualSense",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "Odtwarzaj telefon i radio przez Bluetooth na kontrolerze PS4. Główne wyjście pozostaje aktywne. Odłącz słuchawki od kontrolera.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "Głośność od 1 do 10 dla DualSense i kontrolerów PS4 przez Bluetooth. Najpierw włącz głośnik kontrolera.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Odtwarzaj dźwięki telefonu, rozmowy i GPS na DualSense i kontrolerach PS4 przez Bluetooth przy włączonym głośniku.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Odtwarzaj radio policyjne na DualSense i kontrolerach PS4 przez Bluetooth przy włączonym głośniku.",
+   "Controller speaker": "Głośnik kontrolera",
+   "Map": "Mapa",
+   "Swipes": "Przesunięcia",
+diff --git a/launcher/src/locales/pt-BR.ts b/launcher/src/locales/pt-BR.ts
+index e8fc736c695ff99c553945f2bf98b86c32156403..f1a2d991515673058f69ecc7d181fe545909d309 100644
+--- a/launcher/src/locales/pt-BR.ts
++++ b/launcher/src/locales/pt-BR.ts
+@@ -2135,6 +2135,12 @@ export default {
+   "Touchpad click": "Clique do touchpad",
+   "Green": "Verde",
+   "Purple": "Roxo",
++  "DS4 speaker": "Alto-falante do DS4",
++  "DualSense speaker": "Alto-falante do DualSense",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "Ouça o telefone e o rádio no controle de PS4 via Bluetooth. A saída principal continua ativa. Desconecte os fones do controle.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "Volume de 1 a 10 para DualSense e controles de PS4 via Bluetooth. Primeiro ative o alto-falante do controle.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Ouça sons do telefone, chamadas e GPS no DualSense ou no controle de PS4 via Bluetooth com o alto-falante ligado.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Ouça o rádio da polícia no DualSense ou no controle de PS4 via Bluetooth com o alto-falante ligado.",
+   "Controller speaker": "Alto-falante do controle",
+   "Map": "Mapa",
+   "Swipes": "Deslizes",
+diff --git a/launcher/src/locales/ru.ts b/launcher/src/locales/ru.ts
+index 9b8f3be9b16e85f8dcde221360cdea6f6b103601..45d1f708e487fca61ebae02296494fe26d9c9b40 100644
+--- a/launcher/src/locales/ru.ts
++++ b/launcher/src/locales/ru.ts
+@@ -2377,6 +2377,12 @@ export default {
+   "Touchpad click": "Нажатие сенсорной панели",
+   "Green": "Зелёный",
+   "Purple": "Фиолетовый",
++  "DS4 speaker": "Динамик DS4",
++  "DualSense speaker": "Динамик DualSense",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "Воспроизводить звуки телефона и рации на контроллере PS4 через Bluetooth. Основной звук остаётся включённым. Отсоедините наушники от контроллера.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "Громкость от 1 до 10 для DualSense и контроллеров PS4 через Bluetooth. Сначала включите динамик контроллера.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Воспроизводить звуки телефона, звонки и GPS при включённом динамике DualSense или контроллера PS4 через Bluetooth.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Воспроизводить полицейскую рацию при включённом динамике DualSense или контроллера PS4 через Bluetooth.",
+   "Controller speaker": "Динамик контроллера",
+   "Map": "Карта",
+   "Swipes": "Жесты",
+diff --git a/launcher/src/locales/tr.ts b/launcher/src/locales/tr.ts
+index f441242aef6b13e4783a08d85a21b578c567900f..0fc3809faedd511401f54a5c69472706d7e0b523 100644
+--- a/launcher/src/locales/tr.ts
++++ b/launcher/src/locales/tr.ts
+@@ -2135,6 +2135,12 @@ export default {
+   "Touchpad click": "Dokunmatik yüzey tıklaması",
+   "Green": "Yeşil",
+   "Purple": "Mor",
++  "DS4 speaker": "DS4 hoparlörü",
++  "DualSense speaker": "DualSense hoparlörü",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "Telefonu ve telsizi Bluetooth ile PS4 kontrol cihazından dinleyin. Ana ses açık kalır. Kulaklığı kontrol cihazından çıkarın.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "DualSense ve Bluetooth PS4 kontrol cihazları için ses düzeyi 1 ile 10 arasındadır. Önce hoparlörü açın.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Hoparlör açıkken telefon seslerini, aramaları ve GPS’i DualSense ve Bluetooth PS4 kontrol cihazlarından dinleyin.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Hoparlör açıkken polis telsizini DualSense ve Bluetooth PS4 kontrol cihazlarından dinleyin.",
+   "Controller speaker": "Kumanda hoparlörü",
+   "Map": "Harita",
+   "Swipes": "Kaydırmalar",
+diff --git a/launcher/src/locales/vi.ts b/launcher/src/locales/vi.ts
+index d7458708a07872a03a0936edaf69c8ea34042cdd..a3bc2ae2804e9bf45a82e269a11aad1efc455258 100644
+--- a/launcher/src/locales/vi.ts
++++ b/launcher/src/locales/vi.ts
+@@ -2282,6 +2282,12 @@ export default {
+   "Touchpad click": "Nhấn bàn di cảm ứng",
+   "Green": "Xanh lá",
+   "Purple": "Tím",
++  "DS4 speaker": "Loa DS4",
++  "DualSense speaker": "Loa DualSense",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "Phát âm thanh điện thoại và bộ đàm trên tay cầm PS4 qua Bluetooth. Đầu ra chính vẫn phát âm thanh. Rút tai nghe khỏi tay cầm.",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "Âm lượng từ 1 đến 10 cho DualSense và tay cầm PS4 qua Bluetooth. Hãy bật loa tay cầm trước.",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Phát âm thanh điện thoại, cuộc gọi và GPS trên DualSense và tay cầm PS4 qua Bluetooth khi loa đã bật.",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "Phát bộ đàm cảnh sát trên DualSense và tay cầm PS4 qua Bluetooth khi loa đã bật.",
+   "Controller speaker": "Loa tay cầm",
+   "Map": "Bản đồ",
+   "Swipes": "Thao tác vuốt",
+diff --git a/launcher/src/locales/zh-CN.ts b/launcher/src/locales/zh-CN.ts
+index cb91a67c7f6ce6dc5aa278bad290fe4f6e00502d..d36fe3aa38cef506cbd60bb9d4049b84ca38a00e 100644
+--- a/launcher/src/locales/zh-CN.ts
++++ b/launcher/src/locales/zh-CN.ts
+@@ -2324,6 +2324,12 @@ export default {
+   "Touchpad click": "按下触摸板",
+   "Green": "绿色",
+   "Purple": "紫色",
++  "DS4 speaker": "DS4 扬声器",
++  "DualSense speaker": "DualSense 扬声器",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "通过蓝牙在 PS4 手柄上播放电话和无线电声音。主音频输出保持开启。请拔下手柄上的耳机。",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "设置 DualSense 和蓝牙 PS4 手柄的音量，范围为 1 至 10。请先开启手柄扬声器。",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "开启扬声器后，在 DualSense 和蓝牙 PS4 手柄上播放手机音效、通话和 GPS 导航。",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "开启扬声器后，在 DualSense 和蓝牙 PS4 手柄上播放警用无线电。",
+   "Controller speaker": "手柄扬声器",
+   "Map": "地图",
+   "Swipes": "滑动",
+diff --git a/launcher/src/locales/zh-TW.ts b/launcher/src/locales/zh-TW.ts
+index 0b7e286ab96b2108f38bff8720797826b6eb1367..7cf0db965beb5f7b6ffb31813d77209c06aec2b6 100644
+--- a/launcher/src/locales/zh-TW.ts
++++ b/launcher/src/locales/zh-TW.ts
+@@ -2364,6 +2364,12 @@ export default {
+   "Touchpad click": "按下觸控板",
+   "Green": "綠色",
+   "Purple": "紫色",
++  "DS4 speaker": "DS4 喇叭",
++  "DualSense speaker": "DualSense 喇叭",
++  "Play phone and radio audio on the PS4 controller over Bluetooth. Main audio stays on. Unplug headphones from the controller.": "透過藍牙在 PS4 控制器上播放電話和無線電音效。主音訊輸出保持開啟。請拔下控制器上的耳機。",
++  "Speaker volume from 1 to 10 for DualSense and Bluetooth PS4 controllers. Turn on the speaker for your controller first.": "設定 DualSense 和藍牙 PS4 控制器的音量，範圍為 1 至 10。請先開啟控制器喇叭。",
++  "Play phone sounds, calls and GPS on DualSense and Bluetooth PS4 controllers when their speaker is on.": "開啟喇叭後，在 DualSense 和藍牙 PS4 控制器上播放手機音效、通話和 GPS 導航。",
++  "Play police radio on DualSense and Bluetooth PS4 controllers when their speaker is on.": "開啟喇叭後，在 DualSense 和藍牙 PS4 控制器上播放警用無線電。",
+   "Controller speaker": "控制器喇叭",
+   "Map": "地圖",
+   "Swipes": "滑動",
+diff --git a/launcher/src/pages/settings/sections.ts b/launcher/src/pages/settings/sections.ts
+index dddfcb527e341fd609159fbb4ec0964bf94b76c0..4dc4327a5af4033f17dd22332cf7a94ff148e64b 100644
+--- a/launcher/src/pages/settings/sections.ts
++++ b/launcher/src/pages/settings/sections.ts
+@@ -30,7 +30,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
+     ['DualSense', ['controller_connection', 'controller_vibration_strength', 'controller_haptics_boost', 'controller_trigger_strength', 'controller_trigger_aim', 'controller_trigger_shoot', 'controller_trigger_brake', 'controller_trigger_gas', 'controller_trigger_stiffness']],
+     ['Sound and light', ['controller_speaker', 'controller_speaker_volume', 'controller_mute_button', 'controller_speaker_phone', 'controller_cop_scanner', 'controller_light_bar', 'controller_light_bar_color', 'controller_light_bar_jason', 'controller_light_bar_lucia', 'controller_wanted_stars']],
+     ['Touchpad', ['controller_touchpad', 'controller_touchpad_sensitivity', 'controller_touchpad_invert', 'controller_swipe_up', 'controller_swipe_up_hold', 'controller_swipe_down', 'controller_swipe_down_hold', 'controller_swipe_left', 'controller_swipe_left_hold', 'controller_swipe_right', 'controller_swipe_right_hold']],
+-    ['Controller', ['buttons', 'dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsHaptics', 'dsLightbar', 'left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']],
++    ['Controller', ['controller_ds4_speaker', 'buttons', 'dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsHaptics', 'dsLightbar', 'left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']],
+   ],
+   buttons: controllerGroups.map(({ label, keys }): Group => [label, keys]),
+   game: [
+diff --git a/launcher/src/render.ts b/launcher/src/render.ts
+index 3ebbf13621c3cb000c803a187263dc20bde1059d..cc2d0a4242b29b5b8b301df47156d8c6ef99ee34 100644
+--- a/launcher/src/render.ts
++++ b/launcher/src/render.ts
+@@ -651,7 +651,8 @@ function renderTitleSettingRow(def: Definition): string {
+     cellClass += ' wide'
+     controlHtml = renderUpscalerModeSelectHtml(id, dim.disabled)
+   } else if (titleSwitchOff[def.key]) {
+-    controlHtml = renderSwitch('title-switch', def.key, label, current === 'on', dim.disabled)
++    const checked = current === 'on' || (def.key === 'controller_ds4_speaker' && current === 'default')
++    controlHtml = renderSwitch('title-switch', def.key, label, checked, dim.disabled)
+   } else if (segmentedTitleControls[def.key]) {
+     const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
+     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
+diff --git a/launcher/tests/dualsense-rows.test.mjs b/launcher/tests/dualsense-rows.test.mjs
+index 0e3b3ddf153373e3f218d9684f0252bcbf2ef11b..1d47a15d718d7baa4e63effab0141a80a17810b7 100644
+--- a/launcher/tests/dualsense-rows.test.mjs
++++ b/launcher/tests/dualsense-rows.test.mjs
+@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module'
+ import test from 'node:test'
+ import { runInNewContext } from 'node:vm'
+ import ts from 'typescript'
+-import { hdrSliderFields } from '../src/controls.ts'
++import { hdrSliderFields, titleSwitchOff } from '../src/controls.ts'
+ import { setLanguage, t } from '../src/i18n.ts'
+ import { launcherScript, statements } from './launcher-source.mjs'
+ 
+@@ -25,6 +25,7 @@ const strengths = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
+ const connection = { key: 'controller_connection', label: 'Controller connection', defaultDetail: 'auto', choices: ['auto', 'bluetooth', 'usb'] }
+ const definitions = [
+   connection,
++  { key: 'controller_ds4_speaker', label: 'DS4 speaker', defaultDetail: 'on', choices: ['off', 'on'] },
+   { key: 'controller_vibration_strength', label: 'Vibration strength', defaultDetail: '10', choices: ['off', ...strengths] },
+   { key: 'controller_haptics_boost', label: 'Haptics boost', defaultDetail: 'off', choices: ['off', 'low', 'medium', 'high', 'max'] },
+   { key: 'controller_trigger_strength', label: 'Trigger strength', defaultDetail: '10', choices: strengths },
+@@ -39,7 +40,7 @@ function fixture(values = {}) {
+   const state = {
+     config: { launch: {} }, values, pendingSettingWrites: {}, definitions: new Map(definitions.map(def => [def.key, def])),
+     isNvidiaGpu: () => true, isBinarySwitchDef: () => false, percentageKeys: new Set(), getFieldDimState: () => ({ disabled: false }),
+-    titleSwitchOff: {}, segmentedTitleControls: {}, friendlyDescriptions: {}, hdrSliderFields, icons: {},
++    titleSwitchOff, renderSwitch: (type, key, label, on) => [type, key, label, on].join('|'), segmentedTitleControls: {}, friendlyDescriptions: {}, hdrSliderFields, icons: {},
+     t, esc, tx: (...args) => esc(t(...args)),
+   }
+   runInNewContext(launcherScript(nodes.map(node => node.getText().replace(/^export /, '')).join('\n')), state)
+@@ -47,6 +48,7 @@ function fixture(values = {}) {
+     const row = state.renderTitleSettingRow(state.definitions.get(key))
+     return {
+       options: [...row.matchAll(/<option value="([^"]*)"( selected)?>([^<]*)</g)].map(([, value, selected, text]) => ({ value, text, selected: !!selected })),
++      html: row,
+       modified: row.includes('is-modified'),
+     }
+   }
+@@ -89,6 +91,20 @@ test('each F10 DualSense option sits once in Controls, before the launch-time Co
+   assert.ok(keys.length > 0)
+   const controls = groups.controls
+   const before = controls.slice(0, controls.findIndex(([label]) => label === 'Controller')).flatMap(([, keys]) => keys)
+-  for (const key of keys) assert.equal(before.filter(k => k === key).length, 1, key)
++  const ds4 = 'controller_ds4_speaker'
++  assert.ok(keys.includes(ds4))
++  for (const key of keys) assert.equal(before.filter(k => k === key).length, key === ds4 ? 0 : 1, key)
++  assert.equal(controls.at(-1)[1].filter(k => k === ds4).length, 1)
+   assert.equal(controls.at(-1)[0], 'Controller')
+ })
++
++test('DS4 speaker uses an independent two-position switch, enabled by default', async () => {
++  await setLanguage('en', null)
++  const key = 'controller_ds4_speaker'
++  assert.equal(titleSwitchOff[key], 'off')
++  for (const [value, on] of [[undefined, true], ['default', true], ['off', false], ['on', true]]) {
++    const row = fixture({ controller_speaker: 'off', ...(value ? { [key]: value } : {}) })(key)
++    assert.ok(row.html.includes(['title-switch', key, 'DS4 speaker', on].join('|')), row.html)
++    assert.equal(row.options.length, 0)
++  }
++})
+diff --git a/launcher/tests/settings-sections.test.mjs b/launcher/tests/settings-sections.test.mjs
+index 5f586f01d1fbc37ba045b72b1e31266788b8a5c9..b095b54277d1cc9856ce96eca0b21ab722e0c86e 100644
+--- a/launcher/tests/settings-sections.test.mjs
++++ b/launcher/tests/settings-sections.test.mjs
+@@ -195,7 +195,8 @@ test('Controller buttons has the actions in the groups and order of F10, then th
+     }))
+   // F10 alone has a row that resets them all: here it is the note's button.
+   assert.deepEqual(buttons.at(-1), { label: 'Defaults', keys: [] })
+-  assert.deepEqual(controllerGroups, buttons.slice(0, -1))
++  assert.deepEqual(buttons[0], { label: 'DualShock 4', keys: ['controller_ds4_speaker'] })
++  assert.deepEqual(controllerGroups, buttons.slice(1, -1))
+   assert.deepEqual(controllerGroups.flatMap(g => g.note ?? []), [flyingNote, swimmingNote])
+   assert.deepEqual(controllerGroups.at(-1).keys, edgeFields)
+   // The same actions, sets, buttons and words as F10's.
